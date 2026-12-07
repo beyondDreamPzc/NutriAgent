@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #faf9f5;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f2f4ef;
+  --text-primary: #18221d;
+  --text-secondary: #526058;
+  --color-primary: #15803d;
+  --color-primary-hover: #166534;
+  --color-carbs: #d97706;
+  --color-fat: #0284c7;
+  --border-subtle: #e3e7df;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}

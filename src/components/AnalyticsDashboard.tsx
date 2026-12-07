@@ -1,0 +1,290 @@
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Check,
+  Copy,
+  Database,
+  RefreshCw,
+  ShieldCheck,
+  ThumbsUp,
+  Users,
+} from 'lucide-react';
+import { fetchAnalytics } from '../lib/api';
+import type { AnalyticsSummary } from '../types';
+
+export function AnalyticsDashboard() {
+  const [data, setData] = useState<AnalyticsSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [copiedReport, setCopiedReport] = useState(false);
+
+  async function load() {
+    setLoading(true);
+    try {
+      const res = await fetchAnalytics();
+      setData(res);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function copyMetricsReport() {
+    if (!data) return;
+    const md = [
+      `# 轻食策 NutriAgent · 运行数据日报`,
+      `- 独立访客 Sessions: ${data.uniqueSessions}`,
+      `- 累计膳食分析次数: ${data.totalAnalyses}`,
+      `- 累计智能配餐次数: ${data.totalPlans}`,
+      `- 累计每日打卡记录: ${data.totalDailyLogs}`,
+      `- 食物营养库锚定率 (Grounding Rate): ${data.dbGroundingRatePct}%`,
+      `- 平均端到端响应耗时: ${data.avgLatencyMs} ms`,
+      `- 安全边界护栏触发次数 / 触发率: ${data.guardrailTriggers} 次 (${data.guardrailTriggerRatePct}%)`,
+      `- 真实用户满意度 (好评率): ${
+        data.satisfactionRatePct !== null
+          ? `${data.satisfactionRatePct}% (${data.thumbsUp} 赞 / ${data.thumbsDown} 踩)`
+          : '暂无评价数据'
+      }`,
+      data.topFeedbackTags.length
+        ? `- 高频反馈标签: ${data.topFeedbackTags.map((t) => `${t.tag}(${t.count})`).join('、')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    await navigator.clipboard.writeText(md);
+    setCopiedReport(true);
+    setTimeout(() => setCopiedReport(false), 2000);
+  }
+
+  if (loading && !data) {
+    return (
+      <section aria-busy="true" className="rounded-2xl border border-[var(--border-subtle)] bg-white p-6">
+        <div className="h-5 w-48 animate-pulse rounded bg-[var(--bg-subtle)]" />
+        <div className="mt-4 h-32 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+      </section>
+    );
+  }
+
+  if (!data) return null;
+
+  const maxCalls = Math.max(1, ...data.dailySeries.map((d) => d.calls));
+
+  return (
+    <div className="space-y-5">
+      <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-4 w-4 text-[var(--color-primary)]" />
+              <h2 className="text-base font-semibold">运营与产品数据看板</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              实时统计服务端 SQLite 埋点数据，持续监控用户使用量、营养库锚定率与安全护栏表现。
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>刷新</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyMetricsReport()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+            >
+              {copiedReport ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedReport ? '已复制运行日报' : '导出运行数据日报'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* KPI Cards */}
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <Users className="h-3.5 w-3.5" />
+              <span>独立访客</span>
+            </div>
+            <div className="mt-1 text-xl font-bold tabular-nums">{data.uniqueSessions}</div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <Activity className="h-3.5 w-3.5" />
+              <span>膳食分析 / 配餐</span>
+            </div>
+            <div className="mt-1 text-xl font-bold tabular-nums">
+              {data.totalAnalyses} <span className="text-xs font-normal text-[var(--text-secondary)]">/ {data.totalPlans}</span>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <Database className="h-3.5 w-3.5 text-emerald-600" />
+              <span>营养库锚定率</span>
+            </div>
+            <div className="mt-1 text-xl font-bold tabular-nums text-[var(--color-primary)]">
+              {data.dbGroundingRatePct}%
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="text-xs text-[var(--text-secondary)]">平均响应耗时</div>
+            <div className="mt-1 text-xl font-bold tabular-nums">
+              {data.avgLatencyMs}
+              <span className="ml-0.5 text-xs font-normal text-[var(--text-secondary)]">ms</span>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <ShieldCheck className="h-3.5 w-3.5 text-amber-600" />
+              <span>护栏触发率</span>
+            </div>
+            <div className="mt-1 text-xl font-bold tabular-nums">
+              {data.guardrailTriggerRatePct}%
+              <span className="ml-1 text-xs font-normal text-[var(--text-secondary)]">
+                ({data.guardrailTriggers}次)
+              </span>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-emerald-800">
+              <ThumbsUp className="h-3.5 w-3.5" />
+              <span>用户好评率</span>
+            </div>
+            <div className="mt-1 text-xl font-bold tabular-nums text-emerald-900">
+              {data.satisfactionRatePct !== null ? `${data.satisfactionRatePct}%` : '暂无'}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Trend & Tags */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h3 className="text-sm font-semibold">近 7 天活跃与调用趋势</h3>
+          {data.dailySeries.length === 0 ? (
+            <p className="mt-4 text-xs text-[var(--text-secondary)]">暂无调用数据，先去分析一餐吧。</p>
+          ) : (
+            <div className="mt-4 space-y-2.5">
+              {data.dailySeries.map((d) => (
+                <div key={d.day} className="flex items-center gap-3 text-xs">
+                  <span className="w-20 shrink-0 tabular-nums text-[var(--text-secondary)]">{d.day}</span>
+                  <div className="flex-1 h-3 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <div
+                      style={{ width: `${Math.max(8, Math.round((d.calls / maxCalls) * 100))}%` }}
+                      className="h-full rounded-full bg-[var(--color-primary)]"
+                    />
+                  </div>
+                  <span className="w-28 shrink-0 text-right tabular-nums text-[var(--text-primary)]">
+                    {d.calls} 次 / {d.users} 人
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h3 className="text-sm font-semibold">用户反馈标签分布（迭代依据）</h3>
+          {data.topFeedbackTags.length === 0 ? (
+            <p className="mt-4 text-xs text-[var(--text-secondary)]">
+              暂无用户反馈标签。邀请朋友试用后点击结果页的 👍/👎 即可收集真实口碑。
+            </p>
+          ) : (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {data.topFeedbackTags.map((item) => (
+                <span
+                  key={item.tag}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1 text-xs"
+                >
+                  <span>{item.tag}</span>
+                  <strong className="tabular-nums text-[var(--color-primary)]">{item.count}</strong>
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Recent Feedback & Recent Analyses */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h3 className="text-sm font-semibold mb-3">最新用户原声反馈</h3>
+          {data.recentFeedback.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)]">暂无评价记录。</p>
+          ) : (
+            <ul className="space-y-2 text-xs">
+              {data.recentFeedback.map((fb) => (
+                <li
+                  key={fb.id}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {fb.rating === 1 ? '👍 好评' : '👎 待改进'} · {fb.mealTitle || '膳食分析'}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      {fb.createdAt.slice(0, 16).replace('T', ' ')}
+                    </span>
+                  </div>
+                  {fb.tags.length > 0 && (
+                    <div className="mt-1 text-[11px] text-[var(--color-primary)]">
+                      标签：{fb.tags.join('、')}
+                    </div>
+                  )}
+                  {fb.comment && <p className="mt-1 text-[var(--text-secondary)]">{fb.comment}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <h3 className="text-sm font-semibold mb-3">最近分析样本记录</h3>
+          {data.recentAnalyses.length === 0 ? (
+            <p className="text-xs text-[var(--text-secondary)]">暂无分析记录。</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                    <th className="py-1.5 pr-2 font-medium">菜品</th>
+                    <th className="py-1.5 px-2 font-medium text-right">热量</th>
+                    <th className="py-1.5 px-2 font-medium text-right">评分</th>
+                    <th className="py-1.5 pl-2 font-medium">模式</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]/70">
+                  {data.recentAnalyses.map((a) => (
+                    <tr key={a.id}>
+                      <td className="py-2 pr-2 font-medium">{a.mealTitle}</td>
+                      <td className="py-2 px-2 text-right tabular-nums">{a.totalKcal} kcal</td>
+                      <td className="py-2 px-2 text-right tabular-nums text-[var(--color-primary)]">
+                        {a.nutritionScore}
+                      </td>
+                      <td className="py-2 pl-2 text-[11px] text-[var(--text-secondary)]">
+                        {a.mode === 'live_llm' ? 'Live' : 'Demo'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

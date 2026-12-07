@@ -1,0 +1,179 @@
+import { useCallback, useEffect, useState } from 'react';
+import { BarChart3, CalendarCheck, Leaf, Settings, Utensils } from 'lucide-react';
+import { AnalyticsDashboard } from './components/AnalyticsDashboard';
+import { MealAnalyzer } from './components/MealAnalyzer';
+import { MealPlanner } from './components/MealPlanner';
+import { ProfileBar } from './components/ProfileBar';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  fetchDailyLogs,
+  fetchHealth,
+  fetchTargets,
+  getOrCreateSessionId,
+  loadLlmOverride,
+  loadSavedProfile,
+  saveLlmOverride,
+  saveProfile,
+} from './lib/api';
+import type {
+  DailyLogItem,
+  DailyTargets,
+  HealthStatus,
+  LlmClientOverride,
+  UserProfile,
+} from './types';
+
+type TabId = 'analyze' | 'plan' | 'analytics';
+
+export function App() {
+  const [sessionId] = useState<string>(() => getOrCreateSessionId());
+  const [activeTab, setActiveTab] = useState<TabId>('analyze');
+  const [profile, setProfile] = useState<UserProfile>(() => loadSavedProfile());
+  const [targets, setTargets] = useState<DailyTargets | null>(null);
+  const [logs, setLogs] = useState<DailyLogItem[]>([]);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [llmOverride, setLlmOverride] = useState<LlmClientOverride>(() => loadLlmOverride());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const refreshLogs = useCallback(async () => {
+    try {
+      const res = await fetchDailyLogs(sessionId);
+      setLogs(res.logs);
+    } catch {
+      // ignore initial log fetch errors
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    void fetchHealth().then(setHealth).catch(() => {});
+    void refreshLogs();
+  }, [refreshLogs]);
+
+  useEffect(() => {
+    saveProfile(profile);
+    void fetchTargets(profile)
+      .then((res) => setTargets(res.targets))
+      .catch(() => {});
+  }, [profile]);
+
+  const effectiveMode =
+    llmOverride.provider === 'demo'
+      ? '演示模式'
+      : llmOverride.apiKey
+        ? `自定义 (${llmOverride.model || 'LLM'})`
+        : health?.llmMode === 'live_llm'
+          ? `在线 (${health.model})`
+          : '演示模式';
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-white/90 backdrop-blur">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--color-primary)] text-white shadow-xs">
+              <Leaf className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-bold tracking-tight text-[var(--text-primary)]">
+                  轻食策 NutriAgent
+                </h1>
+                <span className="hidden sm:inline-block rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-primary)]">
+                  {effectiveMode}
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                AI 膳食营养分析 · 场景化配餐 · 安全边界护栏
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span>模型配置</span>
+          </button>
+        </div>
+
+        {/* Navigation Tabs */}
+        <nav aria-label="主导航" className="mx-auto flex max-w-5xl gap-1 px-4 pb-2">
+          {(
+            [
+              { id: 'analyze', label: '膳食分析', icon: Utensils },
+              { id: 'plan', label: `智能配餐 & 打卡 (${logs.length})`, icon: CalendarCheck },
+              { id: 'analytics', label: '产品数据看板', icon: BarChart3 },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                  active
+                    ? 'bg-[var(--color-primary)] text-white shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-5 space-y-5">
+        {activeTab !== 'analytics' && (
+          <ProfileBar profile={profile} targets={targets} onChange={setProfile} />
+        )}
+
+        {activeTab === 'analyze' && (
+          <MealAnalyzer
+            sessionId={sessionId}
+            profile={profile}
+            llmOverride={llmOverride}
+            onLoggedMeal={() => void refreshLogs()}
+          />
+        )}
+
+        {activeTab === 'plan' && (
+          <MealPlanner
+            sessionId={sessionId}
+            profile={profile}
+            targets={targets}
+            logs={logs}
+            llmOverride={llmOverride}
+            onRefreshLogs={() => void refreshLogs()}
+          />
+        )}
+
+        {activeTab === 'analytics' && <AnalyticsDashboard />}
+      </main>
+
+      <footer className="border-t border-[var(--border-subtle)] bg-white py-4 px-4 text-center text-[11px] text-[var(--text-secondary)]">
+        轻食策 NutriAgent · 营养估算与配餐建议仅供日常膳食管理参考，不替代注册营养师或临床医生的医疗诊断。
+      </footer>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        health={health}
+        override={llmOverride}
+        onSave={(next) => {
+          setLlmOverride(next);
+          saveLlmOverride(next);
+        }}
+      />
+    </div>
+  );
+}
+
+export default App;
