@@ -11,7 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { fetchAnalytics } from '../lib/api';
-import { copyTextSafely, downloadTextFile } from '../lib/clipboard';
+import { copyTextSafely } from '../lib/clipboard';
 import type { AnalyticsSummary } from '../types';
 
 export function AnalyticsDashboard() {
@@ -58,7 +58,14 @@ export function AnalyticsDashboard() {
       .filter(Boolean)
       .join('\n');
 
-    downloadTextFile(`nutri-agent-report-${today}.md`, md);
+    const link = document.createElement('a');
+    link.href = '/api/analytics/export';
+    link.download = `nutri-agent-report-${today}.md`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
     const copied = await copyTextSafely(md);
     setReportPreview(md);
     setExportStatus(copied ? 'copied_and_saved' : 'saved_only');

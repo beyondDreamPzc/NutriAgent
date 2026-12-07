@@ -168,6 +168,35 @@ app.get('/api/analytics', (_req, res) => {
   res.json(summary);
 });
 
+app.get('/api/analytics/export', (_req, res) => {
+  const data = getAnalyticsSummary();
+  const today = new Date().toISOString().slice(0, 10);
+  const md = [
+    `# 轻食策 NutriAgent · 运行数据日报 (${today})`,
+    `- 独立访客 Sessions: ${data.uniqueSessions}`,
+    `- 累计膳食分析次数: ${data.totalAnalyses}`,
+    `- 累计智能配餐次数: ${data.totalPlans}`,
+    `- 累计每日打卡记录: ${data.totalDailyLogs}`,
+    `- 食物营养库锚定率 (Grounding Rate): ${data.dbGroundingRatePct}%`,
+    `- 平均端到端响应耗时: ${data.avgLatencyMs} ms`,
+    `- 安全边界护栏触发次数 / 触发率: ${data.guardrailTriggers} 次 (${data.guardrailTriggerRatePct}%)`,
+    `- 真实用户满意度 (好评率): ${
+      data.satisfactionRatePct !== null
+        ? `${data.satisfactionRatePct}% (${data.thumbsUp} 赞 / ${data.thumbsDown} 踩)`
+        : '暂无评价数据'
+    }`,
+    data.topFeedbackTags.length
+      ? `- 高频反馈标签: ${data.topFeedbackTags.map((t) => `${t.tag}(${t.count})`).join('、')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="nutri-agent-report-${today}.md"`);
+  res.send(md);
+});
+
 // Serve built Vite frontend in production
 const clientDist = resolve(process.cwd(), 'dist');
 if (existsSync(clientDist)) {
