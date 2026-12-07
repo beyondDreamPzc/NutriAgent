@@ -8,6 +8,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { generateMealPlan, removeDailyLog } from '../lib/api';
+import { copyTextSafely } from '../lib/clipboard';
 import type {
   DailyLogItem,
   DailyTargets,
@@ -86,9 +87,11 @@ export function MealPlanner({
   }
 
   async function handleCopyOrder(text: string, idx: number) {
-    await navigator.clipboard.writeText(text);
-    setCopiedIdx(idx);
-    setTimeout(() => setCopiedIdx(null), 1800);
+    const ok = await copyTextSafely(text);
+    if (ok) {
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx(null), 1800);
+    }
   }
 
   return (

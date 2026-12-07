@@ -3,7 +3,7 @@ import {
   Activity,
   BarChart3,
   Check,
-  Copy,
+  Download,
   Database,
   RefreshCw,
   ShieldCheck,
@@ -11,12 +11,14 @@ import {
   Users,
 } from 'lucide-react';
 import { fetchAnalytics } from '../lib/api';
+import { copyTextSafely, downloadTextFile } from '../lib/clipboard';
 import type { AnalyticsSummary } from '../types';
 
 export function AnalyticsDashboard() {
   const [data, setData] = useState<AnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [copiedReport, setCopiedReport] = useState(false);
+  const [exportStatus, setExportStatus] = useState<'idle' | 'copied_and_saved' | 'saved_only'>('idle');
+  const [reportPreview, setReportPreview] = useState<string | null>(null);
 
   async function load() {
     setLoading(true);
@@ -32,10 +34,11 @@ export function AnalyticsDashboard() {
     void load();
   }, []);
 
-  async function copyMetricsReport() {
+  async function exportMetricsReport() {
     if (!data) return;
+    const today = new Date().toISOString().slice(0, 10);
     const md = [
-      `# 轻食策 NutriAgent · 运行数据日报`,
+      `# 轻食策 NutriAgent · 运行数据日报 (${today})`,
       `- 独立访客 Sessions: ${data.uniqueSessions}`,
       `- 累计膳食分析次数: ${data.totalAnalyses}`,
       `- 累计智能配餐次数: ${data.totalPlans}`,
@@ -55,9 +58,11 @@ export function AnalyticsDashboard() {
       .filter(Boolean)
       .join('\n');
 
-    await navigator.clipboard.writeText(md);
-    setCopiedReport(true);
-    setTimeout(() => setCopiedReport(false), 2000);
+    downloadTextFile(`nutri-agent-report-${today}.md`, md);
+    const copied = await copyTextSafely(md);
+    setReportPreview(md);
+    setExportStatus(copied ? 'copied_and_saved' : 'saved_only');
+    setTimeout(() => setExportStatus('idle'), 2800);
   }
 
   if (loading && !data) {
@@ -98,14 +103,48 @@ export function AnalyticsDashboard() {
             </button>
             <button
               type="button"
-              onClick={() => void copyMetricsReport()}
+              onClick={() => void exportMetricsReport()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
             >
-              {copiedReport ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copiedReport ? '已复制运行日报' : '导出运行数据日报'}</span>
+              {exportStatus !== 'idle' ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {exportStatus === 'copied_and_saved'
+                  ? '已下载并复制日报'
+                  : exportStatus === 'saved_only'
+                    ? '已导出 .md 日报'
+                    : '导出运行数据日报'}
+              </span>
             </button>
           </div>
         </div>
+
+        {reportPreview && (
+          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-semibold text-[var(--color-primary)]">
+                Markdown 运行日报预览（已生成文件，可直接全选复制）
+              </span>
+              <button
+                type="button"
+                onClick={() => setReportPreview(null)}
+                className="text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                收起
+              </button>
+            </div>
+            <textarea
+              readOnly
+              rows={6}
+              value={reportPreview}
+              onFocus={(e) => e.target.select()}
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-white p-2 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]"
+            />
+          </div>
+        )}
 
         {/* KPI Cards */}
         <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
