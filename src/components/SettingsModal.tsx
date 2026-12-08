@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { KeyRound, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { KeyRound, Lock, X } from 'lucide-react';
 import type { HealthStatus, LlmClientOverride } from '../types';
 
 interface SettingsModalProps {
@@ -46,16 +46,40 @@ const PRESETS = [
 export function SettingsModal({ open, onClose, health, override, onSave }: SettingsModalProps) {
   const [draft, setDraft] = useState<LlmClientOverride>(override);
 
+  // Sync draft with persisted override whenever modal opens
+  useEffect(() => {
+    if (open) {
+      setDraft(override);
+    }
+  }, [open, override]);
+
+  // Close on Escape key
+  useEffect(() => {
+    if (!open) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
+
+  const overrideDisabled = health?.allowClientKeyOverride === false;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]"
     >
-      <div className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-white p-5 shadow-xl">
+      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-white p-5 shadow-xl">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-[var(--color-primary)]" />
@@ -84,137 +108,160 @@ export function SettingsModal({ open, onClose, health, override, onSave }: Setti
               </strong>
             </div>
             <div className="mt-1">
-              若你在这里填入临时 API Key，仅保存在当前浏览器本地，用于调试或覆盖服务端默认配置。
+              {overrideDisabled
+                ? '当前站点管理员已关闭浏览器端自定义 API Key 覆盖，所有请求统一由服务端托管模型执行。'
+                : '若你在这里填入临时 API Key，仅保存在当前浏览器本地，用于调试或覆盖服务端默认配置（自定义 Base URL 仅允许 https:// 公网地址）。'}
             </div>
           </div>
 
-          <div>
-            <span className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-              快速填充常用厂商模板
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {PRESETS.map((p) => (
-                <button
-                  key={p.label}
-                  type="button"
-                  onClick={() =>
-                    setDraft({
-                      ...draft,
-                      provider: p.provider,
-                      baseUrl: p.baseUrl,
-                      model: p.model,
-                    })
-                  }
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs hover:bg-[var(--bg-subtle)]"
-                >
-                  {p.label}
-                </button>
-              ))}
+          {overrideDisabled ? (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              <Lock className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>已启用服务端统一托管模式（ALLOW_CLIENT_KEY_OVERRIDE=false）。</span>
             </div>
-          </div>
+          ) : (
+            <>
+              <div>
+                <span className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  快速填充常用厂商模板
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          provider: p.provider,
+                          baseUrl: p.baseUrl,
+                          model: p.model,
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs hover:bg-[var(--bg-subtle)]"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="llm-provider" className="block text-xs text-[var(--text-secondary)] mb-1">
-                接口协议
-              </label>
-              <select
-                id="llm-provider"
-                value={draft.provider || 'openai_compatible'}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    provider: e.target.value as LlmClientOverride['provider'],
-                  })
-                }
-                className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
-              >
-                <option value="openai_compatible">OpenAI 兼容接口</option>
-                <option value="gemini">Google Gemini 原生</option>
-                <option value="demo">强制使用本地演示引擎</option>
-              </select>
-            </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="llm-provider" className="block text-xs text-[var(--text-secondary)] mb-1">
+                    接口协议
+                  </label>
+                  <select
+                    id="llm-provider"
+                    value={draft.provider || 'openai_compatible'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        provider: e.target.value as LlmClientOverride['provider'],
+                      })
+                    }
+                    className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
+                  >
+                    <option value="openai_compatible">OpenAI 兼容接口</option>
+                    <option value="gemini">Google Gemini 原生</option>
+                    <option value="demo">强制使用本地演示引擎</option>
+                  </select>
+                </div>
 
-            <div>
-              <label htmlFor="llm-model" className="block text-xs text-[var(--text-secondary)] mb-1">
-                模型名称 (Model)
-              </label>
-              <input
-                id="llm-model"
-                type="text"
-                placeholder="deepseek-chat / gemini-2.0-flash"
-                value={draft.model || ''}
-                onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
-              />
-            </div>
-          </div>
+                <div>
+                  <label htmlFor="llm-model" className="block text-xs text-[var(--text-secondary)] mb-1">
+                    模型名称 (Model)
+                  </label>
+                  <input
+                    id="llm-model"
+                    type="text"
+                    placeholder="deepseek-chat / gemini-2.0-flash"
+                    value={draft.model || ''}
+                    onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
 
-          {draft.provider !== 'gemini' && draft.provider !== 'demo' && (
-            <div>
-              <label htmlFor="llm-baseurl" className="block text-xs text-[var(--text-secondary)] mb-1">
-                Base URL
-              </label>
-              <input
-                id="llm-baseurl"
-                type="text"
-                placeholder="https://api.deepseek.com/v1"
-                value={draft.baseUrl || ''}
-                onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
-                className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
-              />
-            </div>
-          )}
+              {draft.provider !== 'gemini' && draft.provider !== 'demo' && (
+                <div>
+                  <label htmlFor="llm-baseurl" className="block text-xs text-[var(--text-secondary)] mb-1">
+                    Base URL
+                  </label>
+                  <input
+                    id="llm-baseurl"
+                    type="url"
+                    placeholder="https://api.deepseek.com/v1"
+                    value={draft.baseUrl || ''}
+                    onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
 
-          {draft.provider !== 'demo' && (
-            <div>
-              <label htmlFor="llm-apikey" className="block text-xs text-[var(--text-secondary)] mb-1">
-                API Key（留空则使用服务端 .env 配置）
-              </label>
-              <input
-                id="llm-apikey"
-                type="password"
-                placeholder="sk-..."
-                value={draft.apiKey || ''}
-                onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
-              />
-            </div>
+              {draft.provider !== 'demo' && (
+                <div>
+                  <label htmlFor="llm-apikey" className="block text-xs text-[var(--text-secondary)] mb-1">
+                    API Key（留空则使用服务端 .env 配置）
+                  </label>
+                  <input
+                    id="llm-apikey"
+                    type="password"
+                    autoComplete="off"
+                    placeholder="sk-..."
+                    value={draft.apiKey || ''}
+                    onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+            </>
           )}
         </div>
 
         <div className="mt-5 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
-          <button
-            type="button"
-            onClick={() => {
-              const cleared: LlmClientOverride = {};
-              setDraft(cleared);
-              onSave(cleared);
-              onClose();
-            }}
-            className="text-xs text-[var(--text-secondary)] underline hover:text-[var(--text-primary)]"
-          >
-            恢复服务端默认
-          </button>
+          {!overrideDisabled ? (
+            <button
+              type="button"
+              onClick={() => {
+                const cleared: LlmClientOverride = {};
+                setDraft(cleared);
+                onSave(cleared);
+                onClose();
+              }}
+              className="text-xs text-[var(--text-secondary)] underline hover:text-[var(--text-primary)]"
+            >
+              恢复服务端默认
+            </button>
+          ) : (
+            <span />
+          )}
 
           <div className="flex gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-xs font-medium"
+              className="rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-xs font-medium hover:bg-[var(--bg-subtle)]"
             >
-              取消
+              {overrideDisabled ? '关闭' : '取消'}
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                onSave(draft);
-                onClose();
-              }}
-              className="rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
-            >
-              保存设置
-            </button>
+            {!overrideDisabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSave({
+                    ...draft,
+                    baseUrl: draft.baseUrl?.trim(),
+                    model: draft.model?.trim(),
+                    apiKey: draft.apiKey?.trim(),
+                  });
+                  onClose();
+                }}
+                className="rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+              >
+                保存设置
+              </button>
+            )}
           </div>
         </div>
       </div>

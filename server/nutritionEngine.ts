@@ -203,7 +203,7 @@ export const FOOD_DB: FoodDbEntry[] = [
   {
     id: 'meat_bun',
     name: '鲜肉大包',
-    aliases: ['肉包', '包子', '鲜肉包', '叉烧包'],
+    aliases: ['肉包', '包子', '鲜肉包', '鲜肉包子', '叉烧包'],
     servingDesc: '1个 (约100g)',
     kcal: 245,
     proteinG: 8.5,
@@ -402,23 +402,37 @@ const ACTIVITY_FACTOR: Record<UserProfile['activity'], number> = {
 export function calculateUserTargets(profile: UserProfile): DailyTargets {
   const base = 10 * profile.weightKg + 6.25 * profile.heightCm - 5 * profile.age;
   const bmr = Math.round(profile.gender === 'male' ? base + 5 : base - 161);
-  const tdee = Math.round(bmr * ACTIVITY_FACTOR[profile.activity]);
+  const tdee = Math.round(bmr * (ACTIVITY_FACTOR[profile.activity] ?? 1.375));
 
   const safeFloor = profile.gender === 'male' ? 1450 : 1200;
-  let targetKcal = tdee;
+  const heightM = profile.heightCm / 100;
+  const bmi = heightM > 0 ? profile.weightKg / (heightM * heightM) : 21;
+
+  let targetKcal = Math.max(safeFloor, tdee);
   let proteinRatio = 0.22;
   let fatRatio = 0.27;
   let fiberG = 25;
-  let formulaNote = '均衡膳食目标（维持当前体重与能量）';
+  let formulaNote =
+    tdee < safeFloor
+      ? `均衡膳食目标（已应用安全热量下限 ${safeFloor} kcal）`
+      : '均衡膳食目标（维持当前体重与能量）';
 
   if (profile.goal === 'fat_loss') {
-    targetKcal = Math.max(safeFloor, tdee - 400);
-    proteinRatio = 0.28;
-    fatRatio = 0.26;
-    fiberG = 28;
-    formulaNote = `温和减脂缺口（TDEE ${tdee} - 400 kcal，安全下限 ${safeFloor} kcal）`;
+    if (bmi < 18.5) {
+      targetKcal = Math.max(safeFloor, tdee);
+      proteinRatio = 0.25;
+      fatRatio = 0.27;
+      fiberG = 26;
+      formulaNote = `当前 BMI ${bmi.toFixed(1)} 偏低，已暂停减脂缺口并按维持热量（${targetKcal} kcal）保护代谢`;
+    } else {
+      targetKcal = Math.max(safeFloor, tdee - 400);
+      proteinRatio = 0.28;
+      fatRatio = 0.26;
+      fiberG = 28;
+      formulaNote = `温和减脂缺口（TDEE ${tdee} - 400 kcal，安全下限 ${safeFloor} kcal）`;
+    }
   } else if (profile.goal === 'muscle_gain') {
-    targetKcal = tdee + 280;
+    targetKcal = Math.max(safeFloor, tdee + 280);
     proteinRatio = 0.28;
     fatRatio = 0.25;
     fiberG = 26;
@@ -448,12 +462,63 @@ export function calculateUserTargets(profile: UserProfile): DailyTargets {
   };
 }
 
+export interface MatchedFoodWithQuantity {
+  entry: FoodDbEntry;
+  multiplier: number;
+  matchedTerm: string;
+}
+
+const CN_NUM_MAP: Record<string, number> = {
+  半: 0.5,
+  一: 1,
+  两: 2,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+};
+
+function parseQuantityNumber(token: string): number | null {
+  if (token in CN_NUM_MAP) return CN_NUM_MAP[token];
+  const parsed = Number(token);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return parsed;
+  }
+  return null;
+}
+
+function detectMultiplierAroundSpan(text: string, start: number, end: number): number {
+  const units = '(?:个|碗|份|杯|瓶|袋|根|片|套|只|盒|颗|小碗|大碗|小份|大份)';
+  const after = text.slice(end, end + 8);
+  const afterMatch = after.match(
+    new RegExp(`^[子]?\\s*(半|[一两二三四五六]|\\d+(?:\\.\\d+)?)\\s*${units}`)
+  );
+  if (afterMatch) {
+    const qty = parseQuantityNumber(afterMatch[1]);
+    if (qty !== null) return Math.min(6, Math.max(0.25, qty));
+  }
+
+  const before = text.slice(Math.max(0, start - 8), start);
+  const beforeMatch = before.match(
+    new RegExp(`(半|[一两二三四五六]|\\d+(?:\\.\\d+)?)\\s*${units}\\s*$`)
+  );
+  if (beforeMatch) {
+    const qty = parseQuantityNumber(beforeMatch[1]);
+    if (qty !== null) return Math.min(6, Math.max(0.25, qty));
+  }
+
+  if (/^\s*小份/.test(after) || /小份\s*$/.test(before)) return 0.8;
+  if (/^\s*大份/.test(after) || /大份\s*$/.test(before)) return 1.25;
+
+  return 1;
+}
+
 /**
- * Deterministic nutrition database lookup by dish name / text query.
- * Uses longest non-overlapping span matching so composite dishes (e.g. "黄焖鸡米饭")
- * do not double-count base ingredients (e.g. "米饭").
+ * Deterministic nutrition database lookup by dish name / text query,
+ * with non-overlapping longest-span matching and adjacent quantity parsing.
  */
-export function lookupFoodDatabase(queryText: string): FoodDbEntry[] {
+export function lookupFoodDatabaseWithQuantities(queryText: string): MatchedFoodWithQuantity[] {
   const normalized = queryText.toLowerCase().trim();
   if (!normalized) return [];
 
@@ -462,17 +527,18 @@ export function lookupFoodDatabase(queryText: string): FoodDbEntry[] {
     start: number;
     end: number;
     length: number;
+    matchedTerm: string;
   }
 
   const candidates: SpanCandidate[] = [];
   for (const entry of FOOD_DB) {
-    let bestSpan: { start: number; end: number; length: number } | null = null;
+    let bestSpan: { start: number; end: number; length: number; matchedTerm: string } | null = null;
     for (const term of [entry.name, ...entry.aliases]) {
       const t = term.toLowerCase();
       const idx = normalized.indexOf(t);
       if (idx !== -1) {
         if (!bestSpan || t.length > bestSpan.length) {
-          bestSpan = { start: idx, end: idx + t.length, length: t.length };
+          bestSpan = { start: idx, end: idx + t.length, length: t.length, matchedTerm: term };
         }
       }
     }
@@ -485,34 +551,72 @@ export function lookupFoodDatabase(queryText: string): FoodDbEntry[] {
 
   const accepted: SpanCandidate[] = [];
   for (const cand of candidates) {
-    const overlaps = accepted.some(
-      (acc) => !(cand.end <= acc.start || cand.start >= acc.end)
-    );
+    const overlaps = accepted.some((acc) => !(cand.end <= acc.start || cand.start >= acc.end));
     if (!overlaps) {
       accepted.push(cand);
     }
   }
 
   accepted.sort((a, b) => a.start - b.start);
-  return accepted.map((c) => c.entry);
+  return accepted.map((c) => ({
+    entry: c.entry,
+    multiplier: detectMultiplierAroundSpan(normalized, c.start, c.end),
+    matchedTerm: c.matchedTerm,
+  }));
 }
 
+/**
+ * Deterministic nutrition database lookup by dish name / text query.
+ * Uses longest non-overlapping span matching so composite dishes (e.g. "黄焖鸡米饭")
+ * do not double-count base ingredients (e.g. "米饭").
+ */
+export function lookupFoodDatabase(queryText: string): FoodDbEntry[] {
+  return lookupFoodDatabaseWithQuantities(queryText).map((m) => m.entry);
+}
+
+/**
+ * Finds the best matching DB reference for a single food item name.
+ * Prioritizes exact match > longest alias contained inside itemName > tightest reverse match,
+ * preventing short names like "米饭" or "鸡蛋" from falsely matching composite dishes like "黄焖鸡米饭".
+ */
 export function findBestDbEntry(itemName: string): FoodDbEntry | undefined {
-  const normalized = itemName.toLowerCase().trim();
+  const normalized = itemName
+    .toLowerCase()
+    .replace(/[（(][^）)]*[）)]/g, '')
+    .trim();
+  if (!normalized) return undefined;
+
   let best: FoodDbEntry | undefined;
-  let bestAliasLen = 0;
+  let bestScore = -1;
 
   for (const entry of FOOD_DB) {
-    for (const alias of [entry.name, ...entry.aliases]) {
-      const a = alias.toLowerCase();
-      if (normalized.includes(a) || a.includes(normalized)) {
-        if (a.length > bestAliasLen) {
-          best = entry;
-          bestAliasLen = a.length;
+    const cleanName = entry.name.toLowerCase().replace(/[（(][^）)]*[）)]/g, '').trim();
+    const terms = [cleanName, ...entry.aliases.map((a) => a.toLowerCase())];
+
+    for (const term of terms) {
+      if (!term) continue;
+      let score = -1;
+
+      if (normalized === term) {
+        score = 1000 + term.length;
+      } else if (normalized.includes(term)) {
+        // Prefer the longest specific term contained in itemName (e.g. "黄焖鸡米饭" over "米饭")
+        score = 500 + term.length * 10;
+      } else if (normalized.length >= 2 && term.includes(normalized)) {
+        // Only allow reverse containment when itemName covers a meaningful fraction of the alias
+        const coverage = normalized.length / term.length;
+        if (coverage >= 0.5) {
+          score = 200 + Math.round(coverage * 100);
         }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = entry;
       }
     }
   }
+
   return best;
 }
 

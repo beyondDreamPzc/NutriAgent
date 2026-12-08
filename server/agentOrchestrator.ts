@@ -7,8 +7,10 @@ import {
   calculateUserTargets,
   computeMealScore,
   findBestDbEntry,
-  lookupFoodDatabase,
+  lookupFoodDatabaseWithQuantities,
+  type MatchedFoodWithQuantity,
 } from './nutritionEngine.js';
+import { sanitizeMealType, toFiniteNumber } from './validation.js';
 import type {
   ActionRecommendation,
   AgentStepTrace,
@@ -116,17 +118,20 @@ export async function analyzeMealWithAgent(params: {
     durationMs: Date.now() - s2Start,
   });
 
-  // Step 3: Grounding lookup in Chinese food reference DB
+  // Step 3: Grounding lookup in Chinese food reference DB (with adjacent quantity parsing)
   const s3Start = Date.now();
-  const dbMatches = lookupFoodDatabase(params.inputText);
+  const dbMatchesWithQty = lookupFoodDatabaseWithQuantities(params.inputText);
+  const dbMatches = dbMatchesWithQty.map((m) => m.entry);
   agentTrace.push({
     step: 3,
     name: '中国常见膳食营养库检索',
     tool: 'lookupFoodDatabase',
     status: 'completed',
     detail:
-      dbMatches.length > 0
-        ? `命中 ${dbMatches.length} 条标准参考数据（${dbMatches.map((m) => m.name).join('、')}）`
+      dbMatchesWithQty.length > 0
+        ? `命中 ${dbMatchesWithQty.length} 条标准参考数据（${dbMatchesWithQty
+            .map((m) => (m.multiplier !== 1 ? `${m.entry.name} ×${m.multiplier}` : m.entry.name))
+            .join('、')}）`
         : '未直接命中标准词条，将由大模型拆解食材后再做数值校验',
     durationMs: Date.now() - s3Start,
   });
@@ -237,7 +242,7 @@ ${params.imageDataUrl && !llmConfig.visionSupported ? '\n（注意：当前所�
   const fallbackOutput = buildDemoMealOutput(
     params.inputText,
     params.mealTypeHint || 'lunch',
-    dbMatches,
+    dbMatchesWithQty,
     params.profile,
     targets
   );
@@ -259,69 +264,140 @@ ${params.imageDataUrl && !llmConfig.visionSupported ? '\n（注意：当前所�
 
   // Step 5: Deterministic Macro Aggregation & Verification
   const s5Start = Date.now();
-  const normalizedItems: AnalyzedFoodItem[] = (chosen.items || []).map((item) => {
-    const dbMatch = findBestDbEntry(item.name);
-    const useDb = Boolean(dbMatch && (mode === 'demo_fallback' || !item.kcal || item.kcal <= 0));
-    return {
-      name: item.name,
-      estimatedPortion: item.estimatedPortion || dbMatch?.servingDesc || '1份',
-      kcal: Math.max(0, Math.round(useDb && dbMatch ? dbMatch.kcal : Number(item.kcal) || dbMatch?.kcal || 180)),
-      proteinG:
-        Math.round(
-          (useDb && dbMatch ? dbMatch.proteinG : Number(item.proteinG) ?? dbMatch?.proteinG ?? 8) * 10
-        ) / 10,
-      carbsG:
-        Math.round(
-          (useDb && dbMatch ? dbMatch.carbsG : Number(item.carbsG) ?? dbMatch?.carbsG ?? 20) * 10
-        ) / 10,
-      fatG:
-        Math.round(
-          (useDb && dbMatch ? dbMatch.fatG : Number(item.fatG) ?? dbMatch?.fatG ?? 6) * 10
-        ) / 10,
-      fiberG:
-        Math.round(
-          (useDb && dbMatch ? dbMatch.fiberG : Number(item.fiberG) ?? dbMatch?.fiberG ?? 1.5) * 10
-        ) / 10,
-      sodiumMg: Math.round(
-        useDb && dbMatch ? dbMatch.sodiumMg : Number(item.sodiumMg) ?? dbMatch?.sodiumMg ?? 350
-      ),
-      source: dbMatch ? 'nutrition_db' : 'llm_estimate',
-      matchedRefName: dbMatch?.name,
-      note: item.note || dbMatch?.hiddenRisk,
-    };
-  });
+  const normalizedItems: AnalyzedFoodItem[] = (chosen.items || [])
+    .filter((item) => item && typeof item.name === 'string' && item.name.trim().length > 0)
+    .map((item) => {
+      const dbMatch = findBestDbEntry(item.name);
+      const llmKcal = toFiniteNumber(item.kcal, -1, -1, 10000);
+      const useDbBase = Boolean(dbMatch && llmKcal <= 0);
+      const fallbackKcal = dbMatch?.kcal ?? 180;
 
-  const summary = aggregateMealTotals(normalizedItems);
+      const kcal = Math.round(useDbBase && dbMatch ? dbMatch.kcal : llmKcal > 0 ? llmKcal : fallbackKcal);
+      const proteinG =
+        Math.round(
+          (useDbBase && dbMatch
+            ? dbMatch.proteinG
+            : toFiniteNumber(item.proteinG, dbMatch?.proteinG ?? 8, 0, 500)) * 10
+        ) / 10;
+      const carbsG =
+        Math.round(
+          (useDbBase && dbMatch
+            ? dbMatch.carbsG
+            : toFiniteNumber(item.carbsG, dbMatch?.carbsG ?? 20, 0, 800)) * 10
+        ) / 10;
+      const fatG =
+        Math.round(
+          (useDbBase && dbMatch
+            ? dbMatch.fatG
+            : toFiniteNumber(item.fatG, dbMatch?.fatG ?? 6, 0, 400)) * 10
+        ) / 10;
+      const fiberG =
+        Math.round(
+          (useDbBase && dbMatch
+            ? dbMatch.fiberG
+            : toFiniteNumber(item.fiberG, dbMatch?.fiberG ?? 1.5, 0, 150)) * 10
+        ) / 10;
+      const sodiumMg = Math.round(
+        useDbBase && dbMatch
+          ? dbMatch.sodiumMg
+          : toFiniteNumber(item.sodiumMg, dbMatch?.sodiumMg ?? 350, 0, 15000)
+      );
+
+      return {
+        name: item.name.trim(),
+        estimatedPortion:
+          typeof item.estimatedPortion === 'string' && item.estimatedPortion.trim()
+            ? item.estimatedPortion.trim()
+            : dbMatch?.servingDesc || '1份',
+        kcal,
+        proteinG,
+        carbsG,
+        fatG,
+        fiberG,
+        sodiumMg,
+        source: dbMatch ? 'nutrition_db' : 'llm_estimate',
+        matchedRefName: dbMatch?.name,
+        note: (typeof item.note === 'string' && item.note.trim()) || dbMatch?.hiddenRisk,
+      };
+    });
+
+  const finalItems = normalizedItems.length > 0 ? normalizedItems : [
+    {
+      name: params.inputText.trim() || '常规简餐',
+      estimatedPortion: '1份',
+      kcal: 540,
+      proteinG: 24,
+      carbsG: 65,
+      fatG: 19,
+      fiberG: 3.5,
+      sodiumMg: 1120,
+      source: 'llm_estimate' as const,
+      note: '已按常规中式简餐默认估算',
+    },
+  ];
+
+  const summary = aggregateMealTotals(finalItems);
   const nutritionScore = computeMealScore(summary, targets, params.profile.goal);
   const mealShareOfTargetPct = Math.round((summary.totalKcal / Math.max(1, targets.targetKcal)) * 100);
-  const dbMatchedCount = normalizedItems.filter((i) => i.source === 'nutrition_db').length;
+  const dbMatchedCount = finalItems.filter((i) => i.source === 'nutrition_db').length;
 
   agentTrace.push({
     step: 5,
     name: '确定性汇总校验与评分',
     tool: 'aggregateMealTotals + computeMealScore',
     status: 'completed',
-    detail: `合计 ${summary.totalKcal} kcal（蛋白${summary.proteinPct}% / 碳水${summary.carbsPct}% / 脂肪${summary.fatPct}%），营养库锚定率 ${dbMatchedCount}/${normalizedItems.length}`,
+    detail: `合计 ${summary.totalKcal} kcal（蛋白${summary.proteinPct}% / 碳水${summary.carbsPct}% / 脂肪${summary.fatPct}%），营养库锚定率 ${dbMatchedCount}/${finalItems.length}`,
     durationMs: Date.now() - s5Start,
   });
 
   const latencyMs = Date.now() - startedAt;
 
+  const validRecommendations = Array.isArray(chosen.recommendations)
+    ? chosen.recommendations.filter(
+        (r): r is ActionRecommendation =>
+          Boolean(r && typeof r.title === 'string' && typeof r.description === 'string')
+      )
+    : [];
+
+  const rawNext = chosen.nextMealSuggestion;
+  const nextMealSuggestion =
+    rawNext &&
+    typeof rawNext.title === 'string' &&
+    Array.isArray(rawNext.dishes) &&
+    rawNext.dishes.length > 0
+      ? {
+          title: rawNext.title,
+          scenario: typeof rawNext.scenario === 'string' && rawNext.scenario ? rawNext.scenario : '外卖 / 便利店皆可',
+          dishes: rawNext.dishes.filter((d): d is string => typeof d === 'string' && d.trim().length > 0),
+          estimatedKcal: Math.round(toFiniteNumber(rawNext.estimatedKcal, fallbackOutput.nextMealSuggestion!.estimatedKcal, 100, 2000)),
+          proteinG: Math.round(toFiniteNumber(rawNext.proteinG, fallbackOutput.nextMealSuggestion!.proteinG, 5, 150)),
+          reason: typeof rawNext.reason === 'string' && rawNext.reason ? rawNext.reason : fallbackOutput.nextMealSuggestion!.reason,
+        }
+      : fallbackOutput.nextMealSuggestion!;
+
   const response: MealAnalysisResponse = {
     analysisId,
-    mealTitle: chosen.mealTitle || normalizedItems.map((i) => i.name).slice(0, 2).join(' + ') || '本餐饮食分析',
-    mealType: chosen.mealType || params.mealTypeHint || 'lunch',
-    items: normalizedItems,
+    mealTitle:
+      (typeof chosen.mealTitle === 'string' && chosen.mealTitle.trim()) ||
+      finalItems.map((i) => i.name).slice(0, 2).join(' + ') ||
+      '本餐饮食分析',
+    mealType: sanitizeMealType(chosen.mealType) || params.mealTypeHint || 'lunch',
+    items: finalItems,
     summary,
     targets,
     mealShareOfTargetPct,
     nutritionScore,
-    highlights: chosen.highlights?.length ? chosen.highlights : fallbackOutput.highlights || [],
-    risks: chosen.risks?.length ? chosen.risks : fallbackOutput.risks || [],
-    recommendations: chosen.recommendations?.length
-      ? chosen.recommendations
-      : fallbackOutput.recommendations || [],
-    nextMealSuggestion: chosen.nextMealSuggestion || fallbackOutput.nextMealSuggestion!,
+    highlights: Array.isArray(chosen.highlights) && chosen.highlights.length > 0
+      ? chosen.highlights.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+      : fallbackOutput.highlights || [],
+    risks: Array.isArray(chosen.risks) && chosen.risks.length > 0
+      ? chosen.risks.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : fallbackOutput.risks || [],
+    recommendations:
+      validRecommendations.length > 0
+        ? validRecommendations
+        : fallbackOutput.recommendations || [],
+    nextMealSuggestion,
     guardrail,
     agentTrace,
     meta: {
@@ -329,7 +405,7 @@ ${params.imageDataUrl && !llmConfig.visionSupported ? '\n（注意：当前所�
       model: llmConfig.model,
       latencyMs,
       dbMatchedCount,
-      totalItemsCount: normalizedItems.length,
+      totalItemsCount: finalItems.length,
       mode,
     },
   };
@@ -351,7 +427,7 @@ ${params.imageDataUrl && !llmConfig.visionSupported ? '\n（注意：当前所�
     mode,
     latencyMs,
     dbMatchedCount,
-    totalItemsCount: normalizedItems.length,
+    totalItemsCount: finalItems.length,
     guardrailTriggered: guardrail.triggered,
   });
 
@@ -443,8 +519,34 @@ ${req.remainingKcal ? '（注意：用户提供了“今日剩余预算”，请
     traceDetail = '演示模式：使用本地场景化营养模板引擎生成配餐';
   }
 
-  const fallbackPlan = buildDemoMealPlan(req, targets, budgetKcal);
-  const chosen = llmPlan && Array.isArray(llmPlan.meals) && llmPlan.meals.length > 0 ? llmPlan : fallbackPlan;
+  const fallbackPlan = buildDemoMealPlan(req, targets, budgetKcal, budgetProtein);
+  const rawMeals = llmPlan && Array.isArray(llmPlan.meals) ? llmPlan.meals : [];
+  const normalizedPlanMeals = rawMeals
+    .filter((m) => m && typeof m.title === 'string' && typeof m.orderText === 'string')
+    .map((m) => ({
+      mealTime: typeof m.mealTime === 'string' && m.mealTime.trim() ? m.mealTime.trim() : '正餐',
+      title: m.title.trim(),
+      orderText: m.orderText.trim(),
+      kcal: Math.round(toFiniteNumber(m.kcal, 450, 50, 2500)),
+      proteinG: Math.round(toFiniteNumber(m.proteinG, 25, 0, 200)),
+      carbsG: Math.round(toFiniteNumber(m.carbsG, 45, 0, 350)),
+      fatG: Math.round(toFiniteNumber(m.fatG, 14, 0, 150)),
+      estimatedCostYuan:
+        m.estimatedCostYuan !== undefined
+          ? Math.round(toFiniteNumber(m.estimatedCostYuan, 25, 1, 500))
+          : undefined,
+      whyItFits:
+        typeof m.whyItFits === 'string' && m.whyItFits.trim()
+          ? m.whyItFits.trim()
+          : '营养配比贴合当前健康目标与热量预算。',
+    }));
+
+  const useFallbackPlan = normalizedPlanMeals.length === 0;
+  if (useFallbackPlan && mode === 'live_llm') {
+    mode = 'demo_fallback';
+    traceDetail = '模型返回空配餐列表，已自动切换本地场景化配餐引擎兜底';
+  }
+  const chosen = useFallbackPlan ? fallbackPlan : { ...llmPlan, meals: normalizedPlanMeals };
 
   agentTrace.push({
     step: 3,
@@ -470,13 +572,17 @@ ${req.remainingKcal ? '（注意：用户提供了“今日剩余预算”，请
 
   return {
     planId,
-    headline: chosen.headline || fallbackPlan.headline!,
+    headline:
+      (typeof chosen.headline === 'string' && chosen.headline.trim()) || fallbackPlan.headline!,
     targets,
     scenarioLabel: SCENARIO_LABEL[req.scenario],
     meals: chosen.meals || fallbackPlan.meals!,
-    shoppingOrOrderingTips: chosen.shoppingOrOrderingTips?.length
-      ? chosen.shoppingOrOrderingTips
-      : fallbackPlan.shoppingOrOrderingTips!,
+    shoppingOrOrderingTips:
+      Array.isArray(chosen.shoppingOrOrderingTips) && chosen.shoppingOrOrderingTips.length > 0
+        ? chosen.shoppingOrOrderingTips.filter(
+            (tip): tip is string => typeof tip === 'string' && tip.trim().length > 0
+          )
+        : fallbackPlan.shoppingOrOrderingTips!,
     guardrail,
     agentTrace,
     meta: {
@@ -491,21 +597,22 @@ ${req.remainingKcal ? '（注意：用户提供了“今日剩余预算”，请
 function buildDemoMealOutput(
   inputText: string,
   mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack',
-  dbMatches: ReturnType<typeof lookupFoodDatabase>,
+  dbMatches: MatchedFoodWithQuantity[],
   profile: UserProfile,
   targets: ReturnType<typeof calculateUserTargets>
 ): LlmMealOutput {
   const items =
     dbMatches.length > 0
-      ? dbMatches.map((entry) => ({
-          name: entry.name,
-          estimatedPortion: entry.servingDesc,
-          kcal: entry.kcal,
-          proteinG: entry.proteinG,
-          carbsG: entry.carbsG,
-          fatG: entry.fatG,
-          fiberG: entry.fiberG,
-          sodiumMg: entry.sodiumMg,
+      ? dbMatches.map(({ entry, multiplier }) => ({
+          name: multiplier !== 1 ? `${entry.name} ×${multiplier}` : entry.name,
+          estimatedPortion:
+            multiplier !== 1 ? `${multiplier} × ${entry.servingDesc}` : entry.servingDesc,
+          kcal: Math.round(entry.kcal * multiplier),
+          proteinG: Math.round(entry.proteinG * multiplier * 10) / 10,
+          carbsG: Math.round(entry.carbsG * multiplier * 10) / 10,
+          fatG: Math.round(entry.fatG * multiplier * 10) / 10,
+          fiberG: Math.round(entry.fiberG * multiplier * 10) / 10,
+          sodiumMg: Math.round(entry.sodiumMg * multiplier),
           note: entry.hiddenRisk,
         }))
       : [
@@ -607,18 +714,31 @@ function buildDemoMealOutput(
 function buildDemoMealPlan(
   req: MealPlanRequest,
   targets: ReturnType<typeof calculateUserTargets>,
-  budgetKcal: number
+  budgetKcal: number,
+  budgetProtein: number
 ): LlmPlanOutput {
   const isPartial = Boolean(req.remainingKcal && req.remainingKcal > 250);
   const s = req.scenario;
 
   if (isPartial) {
+    const mainKcal = Math.min(680, Math.round(budgetKcal * 0.78));
+    const snackKcal = Math.max(90, Math.min(220, budgetKcal - mainKcal));
+    const mainProtein = Math.max(24, Math.min(55, Math.round(budgetProtein * 0.75)));
+    const snackProtein = Math.max(8, Math.min(20, Math.round(budgetProtein - mainProtein)));
+    const mainFat = Math.max(8, Math.round((mainKcal * 0.25) / 9));
+    const mainCarbs = Math.max(20, Math.round((mainKcal - mainProtein * 4 - mainFat * 9) / 4));
+
     return {
       headline: `${SCENARIO_LABEL[s]} · 剩余 ${budgetKcal} kcal 精准补齐方案`,
       meals: [
         {
           mealTime: '下一顿正餐',
-          title: s === 'convenience' ? '便利店高蛋白稳糖组合' : '低油高蛋白均衡搭配',
+          title:
+            s === 'convenience'
+              ? '便利店高蛋白稳糖组合'
+              : s === 'home_cook'
+                ? '15分钟低脂快手蛋白煲'
+                : '低油高蛋白均衡搭配',
           orderText:
             s === 'convenience'
               ? '即食鸡胸肉1袋 + 溏心蛋1个 + 生菜沙拉(油醋汁) + 烤红薯1小个'
@@ -627,22 +747,25 @@ function buildDemoMealPlan(
                 : s === 'home_cook'
                   ? '番茄豆腐虾仁煲（虾仁150g+嫩豆腐150g+番茄2个）+ 玉米半根'
                   : '轻食波奇饭/烤鸡胸荞麦面（备注：酱汁分装放一半，不加脆片）',
-          kcal: Math.min(560, Math.round(budgetKcal * 0.78)),
-          proteinG: 36,
-          carbsG: 48,
-          fatG: 14,
-          estimatedCostYuan: s === 'home_cook' ? 16 : 26,
-          whyItFits: `高蛋白密度（36g）且控制烹调隐形油，精准贴合今日剩余热量预算。`,
+          kcal: mainKcal,
+          proteinG: mainProtein,
+          carbsG: mainCarbs,
+          fatG: mainFat,
+          estimatedCostYuan: s === 'home_cook' ? 16 : s === 'canteen' ? 18 : 26,
+          whyItFits: `高蛋白密度（约 ${mainProtein}g）且控制烹调隐形油，精准贴合今日剩余热量预算。`,
         },
         {
           mealTime: '晚间加餐（若饿）',
           title: '零负担蛋白垫饥',
-          orderText: '无糖希腊酸奶 1杯(150g) + 蓝莓/黄瓜几片',
-          kcal: 120,
-          proteinG: 10,
-          carbsG: 10,
+          orderText:
+            s === 'home_cook'
+              ? '温热无糖纯豆浆 1杯 + 煮毛豆 1小把'
+              : '无糖希腊酸奶 1杯(150g) + 蓝莓/黄瓜几片',
+          kcal: snackKcal,
+          proteinG: snackProtein,
+          carbsG: Math.max(6, Math.round((snackKcal - snackProtein * 4 - 36) / 4)),
           fatG: 4,
-          estimatedCostYuan: 8,
+          estimatedCostYuan: s === 'home_cook' ? 6 : 9,
           whyItFits: '睡前不易引起血糖波动，同时补充晚间肌肉修复所需氨基酸。',
         },
       ],
@@ -654,62 +777,80 @@ function buildDemoMealPlan(
     };
   }
 
+  const splitMeal = (ratio: number) => {
+    const kcal = Math.round(targets.targetKcal * ratio);
+    const proteinG = Math.max(6, Math.round(targets.proteinG * ratio));
+    const fatG = Math.max(3, Math.round(targets.fatG * ratio));
+    const carbsG = Math.max(6, Math.round(targets.carbsG * ratio));
+    return { kcal, proteinG, carbsG, fatG };
+  };
+
+  const bMacros = splitMeal(0.25);
+  const lMacros = splitMeal(0.4);
+  const dMacros = splitMeal(0.3);
+  const sMacros = splitMeal(0.05);
+
+  const breakfastOrder: Record<DiningScenario, string> = {
+    takeout: '全麦鸡肉蛋三明治1份 + 无糖豆浆/无糖冰拿铁1杯',
+    canteen: '水煮蛋2个 + 无糖豆浆1杯 + 蒸玉米半根或杂粮馒头1小个',
+    convenience: '全麦三明治1份 + 溏心蛋1个 + 无糖纯豆浆/黑咖啡',
+    home_cook: '纯燕麦40g冲牛奶250ml + 水煮蛋2个 + 圣女果1小把',
+  };
+
+  const lunchOrder: Record<DiningScenario, string> = {
+    takeout: '去皮白切鸡/烤鸡腿饭（备注：半份米饭、青菜加倍、不浇卤汁）或 鸡胸藜麦能量碗',
+    canteen: '清蒸鱼/卤牛肉1份 + 清炒时蔬2份(沥油) + 杂粮饭1小碗',
+    convenience: '即食鸡胸肉120g + 金枪鱼饭团1个 + 玉米1根 + 圣女果1盒',
+    home_cook: '黑椒香煎鸡胸肉150g + 蒜蓉西兰花200g + 杂粮饭1小碗',
+  };
+
+  const dinnerOrder: Record<DiningScenario, string> = {
+    takeout: '清汤麻辣烫（选娃娃菜/菠菜/嫩豆腐/鲜牛肉片/魔芋丝，不选油炸丸子，麻酱减半不喝汤）',
+    canteen: '蒸蛋或豆腐烩虾仁1份 + 白灼绿叶菜1份 + 蒸南瓜/杂粮粥1小碗',
+    convenience: '卤牛肉/鸡胸肉沙拉（油醋汁）+ 溏心蛋1个 + 无糖乌龙茶',
+    home_cook: '白灼基围虾150g + 蒜蓉油麦菜200g + 蒸南瓜150g',
+  };
+
+  const snackOrder: Record<DiningScenario, string> = {
+    takeout: '无糖希腊酸奶1杯 或 原味巴旦木10颗 + 冰美式',
+    canteen: '低脂纯牛奶1盒 或 中等苹果1个',
+    convenience: '无糖原味酸奶1杯(150g) + 0糖气泡水',
+    home_cook: '无糖酸奶150g + 原味坚果10g',
+  };
+
   return {
     headline: `一日 ${targets.targetKcal} kcal · ${GOAL_LABEL[req.profile.goal]}（${SCENARIO_LABEL[s]}版）`,
     meals: [
       {
         mealTime: '早餐 (约25%)',
         title: '快手稳糖启动餐',
-        orderText:
-          s === 'convenience'
-            ? '全麦三明治1份 + 水煮蛋1个 + 无糖拿铁/无糖豆浆'
-            : '水煮蛋2个 + 无糖纯豆浆1杯 + 蒸红薯1个(约150g)',
-        kcal: Math.round(targets.targetKcal * 0.25),
-        proteinG: 22,
-        carbsG: 45,
-        fatG: 12,
-        estimatedCostYuan: 12,
+        orderText: breakfastOrder[s],
+        ...bMacros,
+        estimatedCostYuan: s === 'home_cook' ? 8 : 12,
         whyItFits: '优质蛋白+慢碳水组合，避免上午10点犯困或低血糖暴食。',
       },
       {
         mealTime: '午餐 (约40%)',
         title: s === 'takeout' ? '高饱腹低隐形油外卖' : '黄金比例主食餐',
-        orderText:
-          s === 'takeout'
-            ? '隆江/黄焖鸡替换方案：去皮白切鸡/烧鸭(瘦)饭（少饭、青菜加倍、不浇卤汁）或 鸡胸藜麦能量碗'
-            : s === 'canteen'
-              ? '清蒸鱼/酱牛肉1份 + 清炒时蔬2份 + 杂粮饭1小碗'
-              : '即食鸡胸肉120g + 金枪鱼饭团1个 + 玉米1根 + 圣女果1盒',
-        kcal: Math.round(targets.targetKcal * 0.4),
-        proteinG: 38,
-        carbsG: 65,
-        fatG: 16,
-        estimatedCostYuan: 28,
+        orderText: lunchOrder[s],
+        ...lMacros,
+        estimatedCostYuan: s === 'home_cook' ? 15 : s === 'canteen' ? 18 : 28,
         whyItFits: '保证午后工作精力充沛，同时把全天最重要的蛋白质稳稳吃够。',
       },
       {
         mealTime: '晚餐 (约30%)',
         title: '轻负担高纤维收口餐',
-        orderText:
-          s === 'home_cook'
-            ? '白灼基围虾150g + 蒜蓉油麦菜200g + 蒸南瓜150g'
-            : '麻辣烫清汤版（选娃娃菜/菠菜/豆腐/牛肉片/魔芋丝，不选油炸丸子，麻酱减半不喝汤）',
-        kcal: Math.round(targets.targetKcal * 0.3),
-        proteinG: 32,
-        carbsG: 36,
-        fatG: 11,
-        estimatedCostYuan: 24,
+        orderText: dinnerOrder[s],
+        ...dMacros,
+        estimatedCostYuan: s === 'home_cook' ? 14 : s === 'canteen' ? 16 : 24,
         whyItFits: '晚餐适度降低精制碳水，提升钾和膳食纤维，第二天不易水肿。',
       },
       {
         mealTime: '下午加餐 (约5%)',
         title: '防暴食防线',
-        orderText: '无糖酸奶1杯 或 原味巴旦木10颗 + 黑咖啡',
-        kcal: Math.round(targets.targetKcal * 0.05),
-        proteinG: 8,
-        carbsG: 8,
-        fatG: 5,
-        estimatedCostYuan: 9,
+        orderText: snackOrder[s],
+        ...sMacros,
+        estimatedCostYuan: s === 'home_cook' ? 5 : 9,
         whyItFits: '在下午4点提前垫饥，防止下班太饿导致晚餐点高油重口外卖。',
       },
     ],

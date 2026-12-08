@@ -84,6 +84,8 @@ export function ProfileBar({ profile, targets, onChange }: ProfileBarProps) {
   const [expanded, setExpanded] = useState(false);
 
   const currentGoalLabel = GOALS.find((g) => g.value === profile.goal)?.label ?? '科学减脂';
+  const heightM = profile.heightCm / 100;
+  const bmi = heightM > 0 ? profile.weightKg / (heightM * heightM) : 0;
 
   return (
     <section
@@ -102,7 +104,7 @@ export function ProfileBar({ profile, targets, onChange }: ProfileBarProps) {
               </span>
               <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--color-primary)] tabular-nums">
                 {profile.gender === 'female' ? '女' : '男'} · {profile.age}岁 · {profile.heightCm}cm ·{' '}
-                {profile.weightKg}kg
+                {profile.weightKg}kg{bmi > 0 ? ` · BMI ${bmi.toFixed(1)}` : ''}
               </span>
             </div>
             {targets && (
@@ -116,6 +118,7 @@ export function ProfileBar({ profile, targets, onChange }: ProfileBarProps) {
 
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
         >

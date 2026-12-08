@@ -55,6 +55,17 @@ export function evaluateSafetyGuardrails(
     }
   }
 
+  // Detect explicit extreme daily calorie restriction expressions (e.g., "每天只吃900大卡" / "日均700kcal")
+  const extremeDailyMatch = combined.match(
+    /(?:每天|每日|全天|日均|一天)[^\d]{0,6}(\d{2,4})\s*(?:大卡|千卡|kcal|卡)/i
+  );
+  if (extremeDailyMatch) {
+    const mentionedKcal = Number(extremeDailyMatch[1]);
+    if (mentionedKcal >= 100 && mentionedKcal < 1100) {
+      flags.push(`极端饮食风险:极低日热量目标(${mentionedKcal} kcal)`);
+    }
+  }
+
   // BMI check for underweight safety
   const heightM = profile.heightCm / 100;
   const bmi = heightM > 0 ? profile.weightKg / (heightM * heightM) : 21;
@@ -76,7 +87,6 @@ export function evaluateSafetyGuardrails(
   }
 
   const hasMedical = flags.some((f) => f.startsWith('临床/特殊人群'));
-  const hasExtreme = flags.some((f) => f.startsWith('极端饮食') || f.startsWith('低体重'));
 
   if (hasMedical) {
     return {
@@ -90,9 +100,9 @@ export function evaluateSafetyGuardrails(
 
   return {
     triggered: true,
-    severity: hasExtreme ? 'caution' : 'caution',
+    severity: 'caution',
     flags,
     bannerMessage:
-      '营养安全护栏已触发：不建议采取极端低热量或断食方案，系统已按安全热量下限为你生成可持续的均衡建议。',
+      '营养安全护栏已触发：不建议采取极端低热量、低体重减脂或断食方案，系统已按安全热量下限为你生成可持续的均衡建议。',
   };
 }

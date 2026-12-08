@@ -1,11 +1,14 @@
-import { useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   BookmarkCheck,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Database,
   Send,
@@ -17,13 +20,16 @@ import {
   Utensils,
 } from 'lucide-react';
 import { addDailyLog, analyzeMeal, submitFeedback } from '../lib/api';
+import { copyTextSafely } from '../lib/clipboard';
 import type { LlmClientOverride, MealAnalysisResponse, UserProfile } from '../types';
 
 interface MealAnalyzerProps {
   sessionId: string;
   profile: UserProfile;
   llmOverride: LlmClientOverride;
+  visionSupported: boolean;
   onLoggedMeal: () => void;
+  onNavigateToPlan: () => void;
 }
 
 const SAMPLE_MEALS = [
@@ -35,6 +41,14 @@ const SAMPLE_MEALS = [
 ];
 
 const FEEDBACK_TAGS = ['估算很准', '建议很实用', '热量偏高', '热量偏低', '不够贴合口味'];
+
+function getDefaultMealType(): 'breakfast' | 'lunch' | 'dinner' | 'snack' {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 10) return 'breakfast';
+  if (hour >= 10 && hour < 14) return 'lunch';
+  if (hour >= 17 && hour < 22) return 'dinner';
+  return 'snack';
+}
 
 async function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -67,26 +81,49 @@ export function MealAnalyzer({
   sessionId,
   profile,
   llmOverride,
+  visionSupported,
   onLoggedMeal,
+  onNavigateToPlan,
 }: MealAnalyzerProps) {
   const [inputText, setInputText] = useState('');
-  const [mealType, setMealType] = useState<'breakfast' | 'lunch' | 'dinner' | 'snack'>('lunch');
+  const [mealType, setMealType] = useState<'breakfast' | 'lunch' | 'dinner' | 'snack'>(() =>
+    getDefaultMealType()
+  );
   const [imageDataUrl, setImageDataUrl] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<MealAnalysisResponse | null>(null);
   const [traceOpen, setTraceOpen] = useState(false);
+  const [loggingMeal, setLoggingMeal] = useState(false);
   const [loggedDone, setLoggedDone] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [copiedNextMeal, setCopiedNextMeal] = useState(false);
 
   // Feedback state
   const [rating, setRating] = useState<1 | -1 | null>(null);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [comment, setComment] = useState('');
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [feedbackSent, setFeedbackSent] = useState(false);
+  const [feedbackDirty, setFeedbackDirty] = useState(false);
+
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   async function handleImageChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    // Reset value so re-selecting the same image works after removal
+    e.target.value = '';
     if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setError('原图体积超过 15MB，请选择更小的餐食照片');
+      return;
+    }
     try {
       const compressed = await compressImageToDataUrl(file);
       setImageDataUrl(compressed);
@@ -96,7 +133,10 @@ export function MealAnalyzer({
     }
   }
 
-  async function runAnalyze(customText?: string, customType?: 'breakfast' | 'lunch' | 'dinner' | 'snack') {
+  async function runAnalyze(
+    customText?: string,
+    customType?: 'breakfast' | 'lunch' | 'dinner' | 'snack'
+  ) {
     const textToAnalyze = (customText ?? inputText).trim();
     if (!textToAnalyze && !imageDataUrl) {
       setError('请输入本餐吃了什么，或点击下方常见示例一键体验');
@@ -105,11 +145,13 @@ export function MealAnalyzer({
 
     setLoading(true);
     setError(null);
+    setActionError(null);
     setLoggedDone(false);
     setRating(null);
     setSelectedTags([]);
     setComment('');
     setFeedbackSent(false);
+    setFeedbackDirty(false);
 
     try {
       const res = await analyzeMeal({
@@ -128,32 +170,67 @@ export function MealAnalyzer({
     }
   }
 
+  function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !loading) {
+      e.preventDefault();
+      void runAnalyze();
+    }
+  }
+
   async function handleLogMeal() {
-    if (!result || loggedDone) return;
-    await addDailyLog({
-      sessionId,
-      mealType: result.mealType,
-      summary: result.mealTitle,
-      totalKcal: result.summary.totalKcal,
-      proteinG: result.summary.proteinG,
-      carbsG: result.summary.carbsG,
-      fatG: result.summary.fatG,
-    });
-    setLoggedDone(true);
-    onLoggedMeal();
+    if (!result || loggedDone || loggingMeal) return;
+    setLoggingMeal(true);
+    setActionError(null);
+    try {
+      await addDailyLog({
+        sessionId,
+        mealType: result.mealType,
+        summary: result.mealTitle,
+        totalKcal: result.summary.totalKcal,
+        proteinG: result.summary.proteinG,
+        carbsG: result.summary.carbsG,
+        fatG: result.summary.fatG,
+      });
+      setLoggedDone(true);
+      onLoggedMeal();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '打卡保存失败，请重试');
+    } finally {
+      setLoggingMeal(false);
+    }
   }
 
   async function handleSendFeedback(chosenRating: 1 | -1) {
-    if (!result) return;
+    if (!result || feedbackSubmitting) return;
     setRating(chosenRating);
-    await submitFeedback({
-      analysisId: result.analysisId,
-      sessionId,
-      rating: chosenRating,
-      tags: selectedTags,
-      comment,
-    });
-    setFeedbackSent(true);
+    setFeedbackSubmitting(true);
+    setActionError(null);
+    try {
+      await submitFeedback({
+        analysisId: result.analysisId,
+        sessionId,
+        rating: chosenRating,
+        tags: selectedTags,
+        comment,
+      });
+      setFeedbackSent(true);
+      setFeedbackDirty(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '反馈提交失败，请重试');
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  }
+
+  async function handleCopyNextMeal() {
+    if (!result) return;
+    const text = `${result.nextMealSuggestion.title}（约 ${result.nextMealSuggestion.estimatedKcal} kcal / 蛋白 ${result.nextMealSuggestion.proteinG}g）：${result.nextMealSuggestion.dishes.join(' + ')}`;
+    const ok = await copyTextSafely(text);
+    if (ok) {
+      setCopiedNextMeal(true);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedNextMeal(false), 1800);
+    }
   }
 
   return (
@@ -181,6 +258,7 @@ export function MealAnalyzer({
               <button
                 key={val}
                 type="button"
+                aria-pressed={mealType === val}
                 onClick={() => setMealType(val)}
                 className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                   mealType === val
@@ -200,9 +278,11 @@ export function MealAnalyzer({
         <textarea
           id="meal-input"
           rows={3}
+          maxLength={1200}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
-          placeholder="像发微信一样描述你吃了什么（含饮品/份量更准）：例如“中午吃了黄焖鸡米饭小份，少放土豆，配了一瓶冰红茶”"
+          onKeyDown={handleTextareaKeyDown}
+          placeholder="像发微信一样描述你吃了什么（含饮品/份量更准，支持 Ctrl+Enter 提交）：例如“中午吃了黄焖鸡米饭小份，少放土豆，配了一瓶冰红茶”"
           className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm leading-relaxed placeholder:text-[var(--text-secondary)]/70"
         />
 
@@ -214,7 +294,15 @@ export function MealAnalyzer({
               className="h-14 w-14 rounded-lg object-cover border border-white"
             />
             <div className="flex-1 text-xs text-[var(--text-secondary)]">
-              已附加餐食照片（若当前模型为纯文本模型，请同时保留简单文字说明）
+              {visionSupported ? (
+                <span className="text-emerald-800">
+                  已附加餐食照片 · 当前模型支持视觉识别，可直接开始分析。
+                </span>
+              ) : (
+                <span>
+                  已附加餐食照片 · 当前为纯文本/演示模式，建议同时补充简短文字说明（或在「模型配置」切换至 Gemini / GPT-4o 开启拍照直识）。
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -244,12 +332,13 @@ export function MealAnalyzer({
               <button
                 key={s.label}
                 type="button"
+                disabled={loading}
                 onClick={() => {
                   setInputText(s.label);
                   setMealType(s.mealType);
                   void runAnalyze(s.label, s.mealType);
                 }}
-                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)]"
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] disabled:opacity-50"
               >
                 {s.label}
               </button>
@@ -272,12 +361,13 @@ export function MealAnalyzer({
             <button
               key={s.label}
               type="button"
+              disabled={loading}
               onClick={() => {
                 setInputText(s.label);
                 setMealType(s.mealType);
                 void runAnalyze(s.label, s.mealType);
               }}
-              className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)]"
+              className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] disabled:opacity-50"
             >
               {s.label}
             </button>
@@ -312,6 +402,15 @@ export function MealAnalyzer({
       {/* Result Section */}
       {result && !loading && (
         <div className="space-y-4">
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+            >
+              {actionError}
+            </div>
+          )}
+
           {/* Guardrail Banner */}
           {result.guardrail.triggered && (
             <section
@@ -366,15 +465,17 @@ export function MealAnalyzer({
                 <button
                   type="button"
                   onClick={() => void handleLogMeal()}
-                  disabled={loggedDone}
+                  disabled={loggedDone || loggingMeal}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
                     loggedDone
                       ? 'bg-emerald-100 text-[var(--color-primary)]'
-                      : 'border border-[var(--color-primary)] text-[var(--color-primary)] hover:bg-emerald-50'
+                      : 'border border-[var(--color-primary)] text-[var(--color-primary)] hover:bg-emerald-50 disabled:opacity-60'
                   }`}
                 >
                   <BookmarkCheck className="h-4 w-4" />
-                  <span>{loggedDone ? '已记入今日打卡' : '记入今日打卡'}</span>
+                  <span>
+                    {loggedDone ? '已记入今日打卡' : loggingMeal ? '保存中...' : '记入今日打卡'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -425,17 +526,17 @@ export function MealAnalyzer({
               <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                 <div
                   style={{ width: `${result.summary.proteinPct}%` }}
-                  className="bg-emerald-600"
+                  className="bg-emerald-600 transition-all"
                   title={`蛋白质 ${result.summary.proteinPct}%`}
                 />
                 <div
                   style={{ width: `${result.summary.carbsPct}%` }}
-                  className="bg-amber-500"
+                  className="bg-amber-500 transition-all"
                   title={`碳水 ${result.summary.carbsPct}%`}
                 />
                 <div
                   style={{ width: `${result.summary.fatPct}%` }}
-                  className="bg-sky-500"
+                  className="bg-sky-500 transition-all"
                   title={`脂肪 ${result.summary.fatPct}%`}
                 />
               </div>
@@ -473,7 +574,7 @@ export function MealAnalyzer({
                       </td>
                       <td className="py-2.5 pl-2">
                         <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
                             item.source === 'nutrition_db'
                               ? 'bg-emerald-50 text-emerald-700'
                               : 'bg-slate-100 text-slate-600'
@@ -496,13 +597,19 @@ export function MealAnalyzer({
               <h4 className="text-sm font-semibold">营养点评与风险排查</h4>
               <div className="space-y-2">
                 {result.highlights.map((h, i) => (
-                  <div key={i} className="flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50/70 rounded-xl p-2.5">
+                  <div
+                    key={i}
+                    className="flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50/70 rounded-xl p-2.5"
+                  >
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
                     <span>{h}</span>
                   </div>
                 ))}
                 {result.risks.map((r, i) => (
-                  <div key={i} className="flex items-start gap-2 text-xs text-amber-950 bg-amber-50/80 rounded-xl p-2.5">
+                  <div
+                    key={i}
+                    className="flex items-start gap-2 text-xs text-amber-950 bg-amber-50/80 rounded-xl p-2.5"
+                  >
                     <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" />
                     <span>{r}</span>
                   </div>
@@ -526,7 +633,7 @@ export function MealAnalyzer({
             </section>
 
             {/* Next Meal Combo Card */}
-            <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 flex flex-col justify-between space-y-3">
+            <section className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 flex flex-col justify-between space-y-4">
               <div>
                 <div className="flex items-center justify-between">
                   <span className="rounded-full bg-[var(--color-primary)] px-2.5 py-0.5 text-[11px] font-semibold text-white">
@@ -557,6 +664,34 @@ export function MealAnalyzer({
                   {result.nextMealSuggestion.reason}
                 </p>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-emerald-200/70">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyNextMeal()}
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-emerald-50"
+                >
+                  {copiedNextMeal ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>已复制搭配</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>复制下顿方案</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onNavigateToPlan}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--color-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+                >
+                  <span>去场景化配餐 & 打卡</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </section>
           </div>
 
@@ -569,6 +704,7 @@ export function MealAnalyzer({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={feedbackSubmitting}
                   onClick={() => void handleSendFeedback(1)}
                   className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
                     rating === 1
@@ -581,6 +717,7 @@ export function MealAnalyzer({
                 </button>
                 <button
                   type="button"
+                  disabled={feedbackSubmitting}
                   onClick={() => void handleSendFeedback(-1)}
                   className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
                     rating === -1
@@ -601,11 +738,12 @@ export function MealAnalyzer({
                   <button
                     key={tag}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
                       setSelectedTags((prev) =>
                         prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
-                      )
-                    }
+                      );
+                      if (feedbackSent) setFeedbackDirty(true);
+                    }}
                     className={`rounded-full px-2.5 py-1 text-[11px] border transition ${
                       active
                         ? 'border-[var(--color-primary)] bg-emerald-50 text-[var(--color-primary)] font-medium'
@@ -622,18 +760,31 @@ export function MealAnalyzer({
               <div className="flex gap-2">
                 <input
                   type="text"
+                  maxLength={500}
                   value={comment}
-                  onChange={(e) => setComment(e.target.value)}
+                  onChange={(e) => {
+                    setComment(e.target.value);
+                    if (feedbackSent) setFeedbackDirty(true);
+                  }}
                   placeholder="补充一句具体反馈（例如：我点的黄焖鸡没吃土豆）..."
                   className="flex-1 rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs"
                 />
                 <button
                   type="button"
+                  disabled={feedbackSubmitting}
                   onClick={() => void handleSendFeedback(rating)}
-                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--text-primary)] px-3 py-1.5 text-xs font-medium text-white"
+                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--text-primary)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
                 >
                   <Send className="h-3 w-3" />
-                  <span>{feedbackSent ? '已更新' : '提交'}</span>
+                  <span>
+                    {feedbackSubmitting
+                      ? '提交中...'
+                      : feedbackSent && !feedbackDirty
+                        ? '已保存反馈'
+                        : feedbackSent
+                          ? '更新反馈'
+                          : '提交'}
+                  </span>
                 </button>
               </div>
             )}
@@ -641,6 +792,7 @@ export function MealAnalyzer({
             <div className="border-t border-[var(--border-subtle)] pt-2">
               <button
                 type="button"
+                aria-expanded={traceOpen}
                 onClick={() => setTraceOpen((v) => !v)}
                 className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >

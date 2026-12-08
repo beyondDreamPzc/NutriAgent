@@ -14,6 +14,32 @@ const SESSION_KEY = 'nutri_agent_session_id';
 const PROFILE_KEY = 'nutri_agent_profile_v1';
 const LLM_KEY = 'nutri_agent_llm_override_v1';
 
+const memoryStorage = new Map<string, string>();
+
+function safeGetItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return memoryStorage.get(key) ?? null;
+  }
+}
+
+function safeSetItem(key: string, value: string): void {
+  memoryStorage.set(key, value);
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota/privacy-mode errors in restricted webviews
+  }
+}
+
+export function getLocalDateString(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export const DEFAULT_PROFILE: UserProfile = {
   gender: 'female',
   age: 25,
@@ -25,16 +51,16 @@ export const DEFAULT_PROFILE: UserProfile = {
 };
 
 export function getOrCreateSessionId(): string {
-  const existing = localStorage.getItem(SESSION_KEY);
+  const existing = safeGetItem(SESSION_KEY);
   if (existing) return existing;
   const fresh = `u-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
-  localStorage.setItem(SESSION_KEY, fresh);
+  safeSetItem(SESSION_KEY, fresh);
   return fresh;
 }
 
 export function loadSavedProfile(): UserProfile {
   try {
-    const raw = localStorage.getItem(PROFILE_KEY);
+    const raw = safeGetItem(PROFILE_KEY);
     if (!raw) return DEFAULT_PROFILE;
     return { ...DEFAULT_PROFILE, ...JSON.parse(raw) };
   } catch {
@@ -43,12 +69,12 @@ export function loadSavedProfile(): UserProfile {
 }
 
 export function saveProfile(profile: UserProfile): void {
-  localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+  safeSetItem(PROFILE_KEY, JSON.stringify(profile));
 }
 
 export function loadLlmOverride(): LlmClientOverride {
   try {
-    const raw = localStorage.getItem(LLM_KEY);
+    const raw = safeGetItem(LLM_KEY);
     return raw ? (JSON.parse(raw) as LlmClientOverride) : {};
   } catch {
     return {};
@@ -56,29 +82,55 @@ export function loadLlmOverride(): LlmClientOverride {
 }
 
 export function saveLlmOverride(override: LlmClientOverride): void {
-  localStorage.setItem(LLM_KEY, JSON.stringify(override));
+  safeSetItem(LLM_KEY, JSON.stringify(override));
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Content-Type') && init?.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
     ...init,
+    headers,
   });
-  const data = await res.json();
+
+  const rawText = await res.text();
+  let data: unknown = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      if (!res.ok) {
+        throw new Error(`服务端响应异常 (${res.status})`);
+      }
+      throw new Error('服务端返回了非 JSON 数据');
+    }
+  }
+
   if (!res.ok) {
-    throw new Error(data?.error || `请求失败 (${res.status})`);
+    const errMsg =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `请求失败 (${res.status})`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
 
-export function fetchHealth(): Promise<HealthStatus> {
-  return requestJson<HealthStatus>('/api/health');
+export function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
+  return requestJson<HealthStatus>('/api/health', { signal });
 }
 
-export function fetchTargets(profile: UserProfile): Promise<{ targets: DailyTargets }> {
+export function fetchTargets(
+  profile: UserProfile,
+  signal?: AbortSignal
+): Promise<{ targets: DailyTargets }> {
   return requestJson<{ targets: DailyTargets }>('/api/targets', {
     method: 'POST',
     body: JSON.stringify({ profile }),
+    signal,
   });
 }
 
@@ -118,15 +170,18 @@ export function submitFeedback(params: {
   rating: 1 | -1;
   tags: string[];
   comment?: string;
-}): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>('/api/feedback', {
+}): Promise<{ ok: boolean; updated?: boolean }> {
+  return requestJson<{ ok: boolean; updated?: boolean }>('/api/feedback', {
     method: 'POST',
     body: JSON.stringify(params),
   });
 }
 
 export function fetchDailyLogs(sessionId: string): Promise<{ logs: DailyLogItem[] }> {
-  return requestJson<{ logs: DailyLogItem[] }>(`/api/logs?sessionId=${encodeURIComponent(sessionId)}`);
+  const logDate = getLocalDateString();
+  return requestJson<{ logs: DailyLogItem[] }>(
+    `/api/logs?sessionId=${encodeURIComponent(sessionId)}&logDate=${encodeURIComponent(logDate)}`
+  );
 }
 
 export function addDailyLog(params: {
@@ -140,7 +195,10 @@ export function addDailyLog(params: {
 }): Promise<{ item: DailyLogItem }> {
   return requestJson<{ item: DailyLogItem }>('/api/logs', {
     method: 'POST',
-    body: JSON.stringify(params),
+    body: JSON.stringify({
+      ...params,
+      logDate: getLocalDateString(),
+    }),
   });
 }
 
@@ -151,6 +209,14 @@ export function removeDailyLog(id: string, sessionId: string): Promise<{ ok: boo
   );
 }
 
-export function fetchAnalytics(): Promise<AnalyticsSummary> {
-  return requestJson<AnalyticsSummary>('/api/analytics');
+export function fetchAnalytics(signal?: AbortSignal): Promise<AnalyticsSummary> {
+  return requestJson<AnalyticsSummary>('/api/analytics', { signal });
+}
+
+export async function fetchAnalyticsExportMarkdown(): Promise<string> {
+  const res = await fetch('/api/analytics/export');
+  if (!res.ok) {
+    throw new Error(`导出日报失败 (${res.status})`);
+  }
+  return res.text();
 }

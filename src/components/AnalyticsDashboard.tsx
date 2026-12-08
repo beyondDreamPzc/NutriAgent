@@ -1,75 +1,80 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Check,
-  Download,
   Database,
+  Download,
   RefreshCw,
   ShieldCheck,
   ThumbsUp,
   Users,
 } from 'lucide-react';
-import { fetchAnalytics } from '../lib/api';
-import { copyTextSafely } from '../lib/clipboard';
+import { fetchAnalytics, fetchAnalyticsExportMarkdown, getLocalDateString } from '../lib/api';
+import { copyTextSafely, downloadTextFile } from '../lib/clipboard';
 import type { AnalyticsSummary } from '../types';
+
+function formatLocalTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 16).replace('T', ' ');
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
 
 export function AnalyticsDashboard() {
   const [data, setData] = useState<AnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<'idle' | 'copied_and_saved' | 'saved_only'>('idle');
   const [reportPreview, setReportPreview] = useState<string | null>(null);
 
-  async function load() {
+  const statusTimerRef = useRef<number | null>(null);
+
+  const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
+    setError(null);
     try {
-      const res = await fetchAnalytics();
+      const res = await fetchAnalytics(signal);
       setData(res);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setError(err instanceof Error ? err.message : '加载产品数据失败，请检查后端服务状态');
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
-    void load();
-  }, []);
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => {
+      controller.abort();
+      if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
+    };
+  }, [load]);
 
   async function exportMetricsReport() {
     if (!data) return;
-    const today = new Date().toISOString().slice(0, 10);
-    const md = [
-      `# 轻食策 NutriAgent · 运行数据日报 (${today})`,
-      `- 独立访客 Sessions: ${data.uniqueSessions}`,
-      `- 累计膳食分析次数: ${data.totalAnalyses}`,
-      `- 累计智能配餐次数: ${data.totalPlans}`,
-      `- 累计每日打卡记录: ${data.totalDailyLogs}`,
-      `- 食物营养库锚定率 (Grounding Rate): ${data.dbGroundingRatePct}%`,
-      `- 平均端到端响应耗时: ${data.avgLatencyMs} ms`,
-      `- 安全边界护栏触发次数 / 触发率: ${data.guardrailTriggers} 次 (${data.guardrailTriggerRatePct}%)`,
-      `- 真实用户满意度 (好评率): ${
-        data.satisfactionRatePct !== null
-          ? `${data.satisfactionRatePct}% (${data.thumbsUp} 赞 / ${data.thumbsDown} 踩)`
-          : '暂无评价数据'
-      }`,
-      data.topFeedbackTags.length
-        ? `- 高频反馈标签: ${data.topFeedbackTags.map((t) => `${t.tag}(${t.count})`).join('、')}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    setError(null);
+    try {
+      const md = await fetchAnalyticsExportMarkdown();
+      const today = getLocalDateString();
+      downloadTextFile(`nutri-agent-report-${today}.md`, md);
 
-    const link = document.createElement('a');
-    link.href = '/api/analytics/export';
-    link.download = `nutri-agent-report-${today}.md`;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    const copied = await copyTextSafely(md);
-    setReportPreview(md);
-    setExportStatus(copied ? 'copied_and_saved' : 'saved_only');
-    setTimeout(() => setExportStatus('idle'), 2800);
+      const copied = await copyTextSafely(md);
+      setReportPreview(md);
+      setExportStatus(copied ? 'copied_and_saved' : 'saved_only');
+      if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = window.setTimeout(() => setExportStatus('idle'), 2800);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出运行日报失败');
+    }
   }
 
   if (loading && !data) {
@@ -77,6 +82,27 @@ export function AnalyticsDashboard() {
       <section aria-busy="true" className="rounded-2xl border border-[var(--border-subtle)] bg-white p-6">
         <div className="h-5 w-48 animate-pulse rounded bg-[var(--bg-subtle)]" />
         <div className="mt-4 h-32 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+      </section>
+    );
+  }
+
+  if (error && !data) {
+    return (
+      <section
+        role="alert"
+        className="rounded-2xl border border-red-200 bg-red-50 p-6 text-center space-y-3"
+      >
+        <AlertTriangle className="mx-auto h-6 w-6 text-red-600" />
+        <div className="text-sm font-semibold text-red-900">运营数据加载失败</div>
+        <p className="text-xs text-red-700">{error}</p>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          <span>重新加载</span>
+        </button>
       </section>
     );
   }
@@ -95,17 +121,19 @@ export function AnalyticsDashboard() {
               <h2 className="text-base font-semibold">运营与产品数据看板</h2>
             </div>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              实时统计服务端 SQLite 埋点数据，持续监控用户使用量、营养库锚定率与安全护栏表现。
+              实时统计服务端 SQLite 埋点数据，持续监控用户使用量、营养库锚定率与安全护栏表现（累计打卡{' '}
+              <strong className="tabular-nums text-[var(--text-primary)]">{data.totalDailyLogs}</strong> 次）。
             </p>
           </div>
 
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={loading}
               onClick={() => void load()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-60"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>刷新</span>
             </button>
             <button
@@ -128,6 +156,15 @@ export function AnalyticsDashboard() {
             </button>
           </div>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+          >
+            {error}
+          </div>
+        )}
 
         {reportPreview && (
           <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3">
@@ -169,7 +206,8 @@ export function AnalyticsDashboard() {
               <span>膳食分析 / 配餐</span>
             </div>
             <div className="mt-1 text-xl font-bold tabular-nums">
-              {data.totalAnalyses} <span className="text-xs font-normal text-[var(--text-secondary)]">/ {data.totalPlans}</span>
+              {data.totalAnalyses}{' '}
+              <span className="text-xs font-normal text-[var(--text-secondary)]">/ {data.totalPlans}</span>
             </div>
           </div>
 
@@ -282,7 +320,7 @@ export function AnalyticsDashboard() {
                       {fb.rating === 1 ? '👍 好评' : '👎 待改进'} · {fb.mealTitle || '膳食分析'}
                     </span>
                     <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-                      {fb.createdAt.slice(0, 16).replace('T', ' ')}
+                      {formatLocalTimestamp(fb.createdAt)}
                     </span>
                   </div>
                   {fb.tags.length > 0 && (

@@ -2,12 +2,18 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { DailyLogItem, FeedbackPayload, MealAnalysisResponse } from './types.js';
+import { formatLocalDate } from './validation.js';
 
 const rawDbPath = process.env.DB_PATH || './data/nutri_agent.db';
 const dbPath = resolve(process.cwd(), rawDbPath);
 mkdirSync(dirname(dbPath), { recursive: true });
 
 const db = new DatabaseSync(dbPath);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA synchronous = NORMAL;
+`);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS events (
@@ -64,6 +70,12 @@ db.exec(`
     fat_g REAL NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
+  CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(event_type, created_at);
+  CREATE INDEX IF NOT EXISTS idx_analyses_created ON analyses(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_feedback_analysis_session ON feedback(analysis_id, session_id);
+  CREATE INDEX IF NOT EXISTS idx_daily_logs_session_date ON daily_logs(session_id, log_date);
 `);
 
 export function recordEvent(params: {
@@ -131,19 +143,29 @@ export function saveAnalysis(params: {
   );
 }
 
-export function saveFeedback(payload: FeedbackPayload) {
-  const stmt = db.prepare(`
-    INSERT INTO feedback (analysis_id, session_id, rating, tags_json, comment, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    payload.analysisId,
-    payload.sessionId,
-    payload.rating,
-    JSON.stringify(payload.tags || []),
-    payload.comment?.trim() || '',
-    new Date().toISOString()
-  );
+export function saveFeedback(payload: FeedbackPayload): { created: boolean } {
+  const existing = db
+    .prepare(
+      `SELECT id FROM feedback WHERE analysis_id = ? AND session_id = ? ORDER BY id DESC LIMIT 1`
+    )
+    .get(payload.analysisId, payload.sessionId) as { id: number } | undefined;
+
+  const tagsJson = JSON.stringify(payload.tags || []);
+  const comment = payload.comment?.trim().slice(0, 500) || '';
+  const now = new Date().toISOString();
+
+  if (existing) {
+    db.prepare(
+      `UPDATE feedback SET rating = ?, tags_json = ?, comment = ?, created_at = ? WHERE id = ?`
+    ).run(payload.rating, tagsJson, comment, now, existing.id);
+    return { created: false };
+  }
+
+  db.prepare(
+    `INSERT INTO feedback (analysis_id, session_id, rating, tags_json, comment, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(payload.analysisId, payload.sessionId, payload.rating, tagsJson, comment, now);
+  return { created: true };
 }
 
 export function saveDailyLog(item: DailyLogItem) {
@@ -168,7 +190,7 @@ export function saveDailyLog(item: DailyLogItem) {
 }
 
 export function getDailyLogs(sessionId: string, logDate?: string): DailyLogItem[] {
-  const targetDate = logDate || new Date().toISOString().slice(0, 10);
+  const targetDate = logDate || formatLocalDate();
   const stmt = db.prepare(`
     SELECT id, session_id as sessionId, log_date as logDate, meal_type as mealType,
            summary, total_kcal as totalKcal, protein_g as proteinG, carbs_g as carbsG,
@@ -183,6 +205,10 @@ export function getDailyLogs(sessionId: string, logDate?: string): DailyLogItem[
 export function deleteDailyLog(id: string, sessionId: string) {
   const stmt = db.prepare(`DELETE FROM daily_logs WHERE id = ? AND session_id = ?`);
   stmt.run(id, sessionId);
+}
+
+export function closeDb() {
+  db.close();
 }
 
 export function getAnalyticsSummary() {
